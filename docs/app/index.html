@@ -20254,6 +20254,8 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
   function closeChat() { if (chatCh) { sb.removeChannel(chatCh); chatCh = null; } active = null; }
   async function openChat(id) {
     ensureChatPage(); var c = convs.filter(function (x) { return x.id === id; })[0]; if (!c) { await loadConvs(); c = convs.filter(function (x) { return x.id === id; })[0]; } if (!c) return;
+    // The cached list can be older than the deal (for example a counter-offer made since), so the deal is read again.
+    var fresh = await sb.from('deals').select('id,ref,listing_id,buyer_id,owner_id,kind,stage,offer,counter,agreed,updated_at,listings(title,area)').eq('id', id).maybeSingle(); if (fresh.data) c.deal = fresh.data;
     closeChat(); active = c; STATE.liveDeal = c; markRead(id);
     $('cl-name').textContent = c.peerName; $('cl-role').textContent = c.role + ' · ' + c.title; $('cl-av').textContent = ini(c.peerName);
     var th = $('cl-thread'); th.innerHTML = ''; goPage('page-chat-live');
@@ -20287,11 +20289,13 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
   function overlay() { return $('call-overlay'); }
   function showCall(name, role, status) { var o = overlay(); if (!o) return; $('call-name').textContent = name; $('call-role').textContent = role; $('call-avatar').textContent = ini(name); $('call-status').textContent = status; if (!act.parentNode) o.insertBefore(act, o.querySelector('.call-controls')); o.classList.add('active'); }
   function setStatus(s) { var e = $('call-status'); if (e) e.textContent = s; }
-  function chanFor(uid) { if (chanCache[uid]) return chanCache[uid]; var ch = sb.channel('user-' + uid); chanCache[uid] = new Promise(function (res) { ch.subscribe(function (st) { if (st === 'SUBSCRIBED') res(ch); }); }); return chanCache[uid]; }
-  async function sendTo(uid, payload) { var ch = await chanFor(uid); payload.from = user.id; ch.send({ type: 'broadcast', event: 'sig', payload: payload }); }
-  function listenMine() { if (userCh) return; userCh = sb.channel('user-' + user.id).on('broadcast', { event: 'sig' }, function (m) { onSignal(m.payload); }).subscribe(); }
+  // Signals go through the server, which checks both people share the deal, stamps the sender and delivers it to
+  // the other person's private inbox. Nobody else can listen in, ring a stranger or fake a hang-up.
+  function sendSig(deal, payload) { return sb.rpc('call_signal', { p_deal: deal, p_payload: JSON.parse(JSON.stringify(payload)) }).then(function (r) { if (r.error && payload.t === 'ring') endLive('Could not call: ' + r.error.message, false); }); }
+  function sendTo(uid, payload) { return sendSig(call && call.deal, payload); }
+  function listenMine() { if (userCh) return; var me = user.id; userCh = sb.channel('inbox-' + me, { config: { private: true } }).on('broadcast', { event: 'sig' }, function (m) { if (user && user.id === me) onSignal(m.payload || {}); }); Promise.resolve(sb.realtime.setAuth && sb.realtime.setAuth()).catch(function () {}).then(function () { if (userCh) userCh.subscribe(); }); }
   function newPc(peer) {
-    var pc = new RTCPeerConnection(ICE); call.pc = pc; call.queue = [];
+    var pc = new RTCPeerConnection(ICE); call.pc = pc; call.queue = call.queue || []; // keeps candidates that arrived while ringing
     pc.onicecandidate = function (e) { if (e.candidate) sendTo(peer, { t: 'ice', c: e.candidate }); };
     pc.ontrack = function (e) { remoteAudio.srcObject = e.streams[0]; remoteAudio.play().catch(function () {}); };
     pc.onconnectionstatechange = function () { if (pc.connectionState === 'connected' && !call.t0) { call.t0 = Date.now(); call.timer = setInterval(function () { var s = Math.floor((Date.now() - call.t0) / 1000); setStatus(String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')); }, 500); } if (pc.connectionState === 'failed') endLive('Call failed', true); };
@@ -20307,11 +20311,11 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
   }
   async function onSignal(p) {
     if (p.t === 'ring') {
-      if (call) return sendTo(p.from, { t: 'busy' });
+      if (call) return sendSig(p.deal, { t: 'busy' });
       call = { peer: p.from, deal: p.deal, name: p.name, role: 'Incoming call', out: false, offer: p.sdp, queue: [] }; showCall(p.name, 'Direct Homes call', 'Incoming call'); act.className = 'on';
       $('dh-acc').onclick = accept; $('dh-dec').onclick = function () { sendTo(call.peer, { t: 'decline' }); cleanup(); }; return;
     }
-    if (!call || p.from !== call.peer) return;
+    if (!call || p.from !== call.peer || p.deal !== call.deal) return;
     if (p.t === 'answer' && call.pc) { await call.pc.setRemoteDescription(p.sdp); (call.queue || []).forEach(function (c) { call.pc.addIceCandidate(c).catch(function () {}); }); call.queue = []; setStatus('Connecting...'); }
     else if (p.t === 'ice') { if (call.pc && call.pc.remoteDescription) call.pc.addIceCandidate(p.c).catch(function () {}); else { call.queue = call.queue || []; call.queue.push(p.c); } }
     else if (p.t === 'hangup' || p.t === 'decline' || p.t === 'busy') { toast(p.t === 'busy' ? 'Line busy' : p.t === 'decline' ? 'Call declined' : 'Call ended', '', '📞'); cleanup(); }
@@ -20319,6 +20323,7 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
   async function accept() {
     act.className = ''; setStatus('Connecting...'); if (!(await mic())) return; var pc = newPc(call.peer); call.local.getTracks().forEach(function (t) { pc.addTrack(t, call.local); });
     await pc.setRemoteDescription(call.offer); var an = await pc.createAnswer(); await pc.setLocalDescription(an); sendTo(call.peer, { t: 'answer', sdp: an });
+    (call.queue || []).forEach(function (c) { pc.addIceCandidate(c).catch(function () {}); }); call.queue = [];
   }
   function cleanup() {
     if (!call) return; clearTimeout(call.ring); clearInterval(call.timer); if (call.local) call.local.getTracks().forEach(function (t) { t.stop(); }); if (call.pc) call.pc.close();
@@ -20465,25 +20470,49 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
     if (!off.amount) return;
     var amOwner = d.owner_id === user.id, st = d.stage, box = document.createElement('div'); box.id = 'cl-offer'; box.className = 'chat-pill'; box.style.cssText = 'display:block;text-align:left;white-space:normal;margin:8px 0';
     var line = '<b>Offer</b>: ' + esc(describe(off, d.kind)); if (d.counter && d.counter.amount) line += '<br><b>Counter-offer</b>: ' + esc(describe(d.counter, d.kind));
-    var status = st === 'agreed' ? 'Agreed' : st === 'declined' ? 'Declined' : st === 'terms' ? 'Counter-offer sent' : 'Waiting for the owner'; line += '<br><b>Status</b>: ' + status;
+    var status = st === 'signed' ? 'Contract signed by both' : st === 'agreed' ? 'Agreed' : st === 'declined' ? 'Declined' : st === 'terms' ? 'Counter-offer sent' : 'Waiting for the owner'; line += '<br><b>Status</b>: ' + status;
     var acts = '';
     if (amOwner && (st === 'offer' || st === 'terms')) acts = '<button data-a="accept">Accept</button><button data-a="counter" class="sec">Counter</button><button data-a="decline" class="sec">Decline</button>';
     if (!amOwner && st === 'terms') acts = '<button data-a="acceptc">Accept counter-offer</button><button data-a="decline" class="sec">Decline</button>';
+    if (d.kind === 'rent' && (st === 'agreed' || st === 'drafted' || st === 'signed') && window.DH.contract) acts = '<button data-a="contract">' + (st === 'signed' ? 'View the signed tenancy contract' : 'Open the tenancy contract') + '</button>';
     box.innerHTML = line + (acts ? '<div id="of-acts" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">' + acts + '</div>' : ''); th.insertBefore(box, th.firstChild);
     if (amOwner && window.DH.lowOffer) window.DH.lowOffer(box, d);
     box.querySelectorAll('[data-a]').forEach(function (b) { b.style.cssText = 'border:0;border-radius:8px;padding:8px 12px;font:600 13px system-ui;background:' + (b.className === 'sec' ? '#eef1f5' : '#003F7D') + ';color:' + (b.className === 'sec' ? '#12263f' : '#fff'); b.onclick = function () { offerAction(b.getAttribute('data-a')); }; });
   }
   async function offerAction(a) {
     var d = active.deal, upd = {}, say = '';
+    if (a === 'contract') return window.DH.contract(d.id);
     if (a === 'accept') { upd = { stage: 'agreed', agreed: d.offer }; say = 'I accepted the offer.'; }
     else if (a === 'acceptc') { upd = { stage: 'agreed', agreed: d.counter }; say = 'I accepted the counter-offer.'; }
     else if (a === 'decline') { upd = { stage: 'declined' }; say = 'I declined.'; }
     else if (a === 'counter') {
-      var v = prompt_('Counter-offer amount in AED'); if (!v) return; var base = d.kind === 'rent' ? { amount: v, cheques: d.offer.cheques, moveInDays: d.offer.moveInDays } : { amount: v, financing: d.offer.financing, closingDays: d.offer.closingDays };
-      upd = { stage: 'terms', counter: base }; say = 'I made a counter-offer: ' + describe(base, d.kind);
+      if (window.__dhPrompt) { var v = prompt_('Counter-offer amount in AED'); if (!v) return; var base = d.kind === 'rent' ? { amount: v, cheques: d.offer.cheques, moveInDays: d.offer.moveInDays } : { amount: v, financing: d.offer.financing, closingDays: d.offer.closingDays }; upd = { stage: 'terms', counter: base }; say = 'I made a counter-offer: ' + describe(base, d.kind); }
+      else return counterPanel(d);
     }
     var r = await sb.from('deals').update(upd).eq('id', d.id).select().single(); if (r.error) return toast('Could not update', r.error.message, '⚠️');
     active.deal = r.data; renderOffer(); await sb.from('messages').insert({ deal_id: d.id, sender_id: user.id, text: say });
+  }
+  // The owner can change every term of the offer, not just the price.
+  function counterPanel(d) {
+    var o = d.counter && d.counter.amount ? d.counter : d.offer, rent = d.kind === 'rent', opt = function (v, cur, label) { return '<option value="' + v + '"' + (String(v) === String(cur) ? ' selected' : '') + '>' + label + '</option>'; };
+    var fields = rent
+      ? '<label>Yearly rent (AED)<input id="co-amt" inputmode="numeric" value="' + esc(Number(o.amount || 0).toLocaleString('en-US')) + '"></label>' +
+        '<label>Number of cheques<select id="co-chq">' + [1, 2, 3, 4, 6, 12].map(function (n) { return opt(n, o.cheques, n + (n === 1 ? ' cheque' : ' cheques')); }).join('') + '</select></label>' +
+        '<label>Move in within<select id="co-days">' + [7, 14, 30, 45, 60, 90].map(function (n) { return opt(n, o.moveInDays, n + ' days'); }).join('') + '</select></label>'
+      : '<label>Price (AED)<input id="co-amt" inputmode="numeric" value="' + esc(Number(o.amount || 0).toLocaleString('en-US')) + '"></label>' +
+        '<label>Payment<select id="co-fin">' + ['Cash', 'Mortgage'].map(function (n) { return opt(n, /cash/i.test(o.financing || '') ? 'Cash' : 'Mortgage', n); }).join('') + '</select></label>' +
+        '<label>Close the sale within<select id="co-days">' + [15, 30, 45, 60, 90].map(function (n) { return opt(n, o.closingDays, n + ' days'); }).join('') + '</select></label>';
+    panel('<h3>Make a counter-offer</h3><p>Change any of the terms. The ' + (rent ? 'tenant' : 'buyer') + ' can accept it or decline.</p>' + fields + '<div id="dh-msg"></div><button id="co-go">Send counter-offer</button><button class="sec" id="co-x">Cancel</button>');
+    $('co-x').onclick = closeSheet;
+    $('co-go').onclick = async function () {
+      var amt = parseInt(String(val('co-amt')).replace(/[^0-9]/g, ''), 10) || 0; if (amt < 1000) return msg('Enter the amount in AED.');
+      var c = rent ? { amount: amt, cheques: Number(val('co-chq')), moveInDays: Number(val('co-days')) } : { amount: amt, financing: val('co-fin'), closingDays: Number(val('co-days')) };
+      $('co-go').disabled = true; msg('Sending...', true);
+      var r = await sb.from('deals').update({ stage: 'terms', counter: c }).eq('id', d.id).select().single();
+      if (r.error) { $('co-go').disabled = false; return msg('Could not send: ' + r.error.message); }
+      closeSheet(); if (active && active.id === d.id) { active.deal = r.data; renderOffer(); }
+      await sb.from('messages').insert({ deal_id: d.id, sender_id: user.id, text: 'I made a counter-offer: ' + describe(c, d.kind) });
+    };
   }
   function prompt_(label) { var v = window.__dhPrompt ? window.__dhPrompt(label) : null; if (v != null) return Number(v) || 0; var x = window.prompt ? window.prompt(label) : null; return Number(x) || 0; }
 
@@ -20661,7 +20690,7 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
     var other = ((got[0] || {}).data || {}).name || (buyer ? 'the owner' : 'the other party'), visits = got[1].data || [], reqs = got[2].data || [];
     var agreed = d.agreed && d.agreed.amount, mine = buyer ? d.tenant_sig : d.lessor_sig, theirs = buyer ? d.lessor_sig : d.tenant_sig;
     var registered = reqs.some(function (q) { return q.status === 'done' && (q.kind === 'ejari' || q.kind === 'sale_transfer'); });
-    var steps = [['Enquiry', true], ['Visit confirmed', visits.some(function (a) { return a.kind === 'viewing' && a.status === 'confirmed'; })], ['Offer made', !!(d.offer && d.offer.amount)], ['Terms agreed', !!agreed], ['Signed by both', !!(d.tenant_sig && d.lessor_sig)], [d.kind === 'rent' ? 'Ejari registered' : 'Ownership transferred', registered]];
+    var steps = [['Enquiry', true], ['Visit confirmed', visits.some(function (a) { return a.kind === 'viewing' && a.status === 'confirmed'; })], ['Offer made', !!(d.offer && d.offer.amount)], ['Terms agreed', !!agreed], [d.kind === 'rent' ? 'Contract signed by both' : 'Signed by both', d.stage === 'signed' || !!(d.tenant_sig && d.lessor_sig)], [d.kind === 'rent' ? 'Ejari registered' : 'Ownership transferred', registered]];
 
     var vis = visits.map(function (a) {
       var asked = a.requested_by === me().id, live = a.status === 'requested' || a.status === 'confirmed', acts = '';
@@ -20673,7 +20702,9 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
     }).join('');
 
     var sign = '';
-    if (agreed && d.stage !== 'declined') {
+    if (agreed && d.stage !== 'declined' && d.kind === 'rent') {
+      sign = '<div class="dh-box"><b>Tenancy contract</b><br>' + esc(K.describe(d.agreed, d.kind)) + '<br>' + (d.stage === 'signed' ? 'Signed by both of you on the official Ejari tenancy contract form.' : 'Fill in and sign the official Ejari tenancy contract form together. Either of you can edit it.') + '<div class="dh-row"><button id="dl-contract">' + (d.stage === 'signed' ? 'View the signed contract' : 'Open the tenancy contract') + '</button></div></div>';
+    } else if (agreed && d.stage !== 'declined') {
       sign = '<div class="dh-box"><b>Agreed terms</b><br>' + esc(l.title) + ', ' + esc(l.area) + '<br>' + esc(K.describe(d.agreed, d.kind)) + '<br>You: ' + (mine ? 'signed' : 'not signed yet') + '<br>' + esc(other) + ': ' + (theirs ? 'signed' : 'not signed yet') +
         '<br><span class="dh-muted">This records what you agreed in the app. It is not the ' + (d.kind === 'rent' ? 'official tenancy contract or Ejari registration' : 'official sale agreement (Form F) and does not transfer ownership') + '. Our team can arrange that. No money is held by Direct Homes.</span>' + (mine ? '' : '<div class="dh-row"><button id="dl-sign">Sign these terms</button></div>') + '</div>';
     }
@@ -20688,6 +20719,7 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
     if ($('dl-visit')) $('dl-visit').onclick = function () { openDeal = null; var p = LISTINGS.filter(function (x) { return x.id === d.listing_id; })[0]; if (p) bookVisit(p); else msg('This property is no longer listed.'); };
     if ($('dl-ejari')) $('dl-ejari').onclick = function () { openDeal = null; window.DH.bookEjari(id); };
     if ($('dl-sign')) $('dl-sign').onclick = function () { signPad(d); };
+    if ($('dl-contract')) $('dl-contract').onclick = function () { openDeal = null; window.DH.contract(d.id); };
     each('[data-cal]', function (b) { var a = visits.filter(function (x) { return x.id === b.getAttribute('data-cal'); })[0]; window.DH.chooseCalendar({ title: (a.kind === 'viewing' ? 'Viewing: ' : a.kind === 'ejari' ? 'Ejari appointment: ' : 'Trustee appointment: ') + (l.title || '') + (a.status === 'confirmed' ? '' : ' (waiting for confirmation)'), at: a.at, place: a.place || l.area, notes: a.note || '' }, function () { deal(id); }); });
     each('[data-v]', async function (b) {
       b.disabled = true; var u = await sb.from('appointments').update({ status: b.getAttribute('data-s') }).eq('id', b.getAttribute('data-v')).select();
@@ -21525,6 +21557,296 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
   window.DH.signedChange = function () { if (beforeSigned) beforeSigned(); loadBlocks(); };
   Object.assign(window.DH, { report: report, block: block, blockedPeople: blockedPeople });
   loadBlocks();
+})();
+
+;
+// The tenancy contract, written on the official Ejari unified tenancy contract form (all three pages, unchanged).
+// The app only fills in the blanks and adds the signatures. Both sides can edit every field; any edit makes a new
+// version and clears both signatures (the database enforces this). When both sign the same version it is locked.
+(function () {
+  var K = window.DH && window.DH.core; if (!K) return;
+  var sb = K.sb, $ = K.$, esc = K.esc, panel = K.panel, msg = K.msg, val = K.val, toast = K.toast, closeSheet = K.closeSheet;
+  var me = function () { return window.DH.user; };
+  var PAGES = ['https://directhomes.ae/app/ejari/page1.jpg', 'https://directhomes.ae/app/ejari/page2.jpg', 'https://directhomes.ae/app/ejari/page3.jpg'];
+  var PW = 596, PH = 842, SCALE = 2; // PDF points; page images are drawn at 2 pixels per point
+
+  // Every blank on the form: key, label, who it belongs to, page, x, baseline y, width (points), max length.
+  var F = [
+    ['date', 'Contract date', 'contract', 0, 47, 117, 78, 12],
+    ['owner_name', "Owner's name", 'lessor', 0, 92, 180, 430, 70],
+    ['lessor_name', "Lessor's name", 'lessor', 0, 92, 202, 430, 70],
+    ['lessor_eid', "Lessor's Emirates ID", 'lessor', 0, 112, 225, 375, 24],
+    ['lessor_license', 'License No. (if a company)', 'lessor', 0, 80, 245, 112, 30],
+    ['lessor_authority', 'Licensing authority (if a company)', 'lessor', 0, 376, 245, 76, 40],
+    ['lessor_email', "Lessor's email", 'lessor', 0, 92, 272, 395, 60],
+    ['lessor_phone', "Lessor's phone", 'lessor', 0, 94, 294, 410, 20],
+    ['tenant_name', "Tenant's name", 'tenant', 0, 94, 350, 420, 70],
+    ['tenant_eid', "Tenant's Emirates ID", 'tenant', 0, 112, 372, 370, 24],
+    ['tenant_license', 'License No. (if a company)', 'tenant', 0, 80, 393, 112, 30],
+    ['tenant_authority', 'Licensing authority (if a company)', 'tenant', 0, 376, 393, 76, 40],
+    ['tenant_email', "Tenant's email", 'tenant', 0, 92, 420, 390, 60],
+    ['tenant_phone', "Tenant's phone", 'tenant', 0, 94, 442, 405, 20],
+    ['usage', 'Property usage', 'property', 0, 0, 0, 0, 0],
+    ['plot_no', 'Plot No.', 'property', 0, 67, 522, 190, 30],
+    ['makani_no', 'Makani No.', 'property', 0, 349, 522, 175, 20],
+    ['building_name', 'Building name', 'property', 0, 90, 545, 165, 45],
+    ['property_no', 'Property No. (unit)', 'property', 0, 353, 545, 175, 30],
+    ['property_type', 'Property type', 'property', 0, 88, 568, 170, 40],
+    ['property_area', 'Property area (sq m)', 'property', 0, 377, 568, 113, 12],
+    ['location', 'Location', 'property', 0, 69, 591, 198, 60],
+    ['dewa', 'Premises No. (DEWA)', 'property', 0, 385, 591, 120, 20],
+    ['period_from', 'Contract period from', 'contract', 0, 96, 645, 80, 12],
+    ['period_to', 'Contract period to', 'contract', 0, 180, 645, 76, 12],
+    ['contract_value', 'Contract value (AED)', 'contract', 0, 361, 648, 160, 30],
+    ['annual_rent', 'Annual rent (AED)', 'contract', 0, 82, 672, 165, 30],
+    ['deposit', 'Security deposit amount (AED)', 'contract', 0, 396, 672, 128, 30],
+    ['payment_mode', 'Mode of payment', 'contract', 0, 101, 694, 420, 90],
+    ['term1', 'Additional term 1', 'terms', 2, 52, 324, 498, 120],
+    ['term2', 'Additional term 2', 'terms', 2, 52, 349, 498, 120],
+    ['term3', 'Additional term 3', 'terms', 2, 52, 374, 498, 120],
+    ['term4', 'Additional term 4', 'terms', 2, 52, 399, 498, 120],
+    ['term5', 'Additional term 5', 'terms', 2, 52, 424, 498, 120]
+  ];
+  var BY = {}; F.forEach(function (f) { BY[f[0]] = f; });
+  var USAGE = { Industrial: 152, Commercial: 259, Residential: 372.5 };
+  var SECTIONS = [['lessor', 'Owner / lessor'], ['tenant', 'Tenant'], ['property', 'Property'], ['contract', 'Contract'], ['terms', 'Additional terms']];
+  var REQUIRED = ['owner_name', 'lessor_name', 'lessor_eid', 'lessor_email', 'lessor_phone', 'tenant_name', 'tenant_eid', 'tenant_email', 'tenant_phone', 'usage', 'property_type', 'location', 'period_from', 'period_to', 'contract_value', 'annual_rent', 'payment_mode'];
+  // Signature boxes per page: tenant then landlord: [x, y, w, h] and the date position.
+  var SIG = [{ y: 742, dy: 804 }, { y: 742, dy: 804 }, { y: 712, dy: 774 }];
+
+  var aed = function (n) { return Number(n) ? Number(n).toLocaleString('en-US') : ''; };
+  var dmy = function (d) { return ('0' + d.getDate()).slice(-2) + '/' + ('0' + (d.getMonth() + 1)).slice(-2) + '/' + d.getFullYear(); };
+  var addDays = function (d, n) { var x = new Date(d.getTime()); x.setDate(x.getDate() + n); return x; };
+  var signedBoth = function (c) { return c.tenant_signed_version === c.version && c.lessor_signed_version === c.version; };
+
+  /* ---------------- drawing the form ---------------- */
+  var imgs = {};
+  function loadImg(i) {
+    if (imgs[i]) return imgs[i];
+    imgs[i] = new Promise(function (res, rej) { var im = new Image(); im.crossOrigin = 'anonymous'; im.onload = function () { res(im); }; im.onerror = function () { delete imgs[i]; rej(new Error('The contract form did not load. Check your internet connection.')); }; im.src = PAGES[i]; });
+    return imgs[i];
+  }
+  function text(g, s, x, y, w, size) {
+    s = String(s || '').replace(/\s+/g, ' ').trim(); if (!s) return;
+    var rtl = /[֐-ࣿ]/.test(s), fs = size || 8;
+    g.font = '500 ' + fs + 'px "Helvetica Neue", Arial, "Geeza Pro", "Noto Naskh Arabic", sans-serif';
+    while (g.measureText(s).width > w && fs > 5) { fs -= 0.25; g.font = '500 ' + fs + 'px "Helvetica Neue", Arial, "Geeza Pro", "Noto Naskh Arabic", sans-serif'; }
+    while (g.measureText(s).width > w && s.length > 1) s = s.slice(0, -2) + '…';
+    g.direction = rtl ? 'rtl' : 'ltr'; g.textAlign = rtl ? 'right' : 'left';
+    g.fillText(s, rtl ? x + w : x, y);
+  }
+  function drawSig(g, sig, x, y, w, h) {
+    if (!sig || !sig.strokes) return;
+    var pts = [].concat.apply([], sig.strokes); if (!pts.length) return;
+    var x0 = Math.min.apply(null, pts.map(function (p) { return p.x; })), x1 = Math.max.apply(null, pts.map(function (p) { return p.x; }));
+    var y0 = Math.min.apply(null, pts.map(function (p) { return p.y; })), y1 = Math.max.apply(null, pts.map(function (p) { return p.y; }));
+    var k = Math.min(w / Math.max(1, x1 - x0), h / Math.max(1, y1 - y0)), ox = x + (w - (x1 - x0) * k) / 2, oy = y + (h - (y1 - y0) * k) / 2;
+    g.save(); g.strokeStyle = '#0B2A73'; g.lineWidth = 1.1; g.lineCap = 'round'; g.lineJoin = 'round';
+    sig.strokes.forEach(function (s) { g.beginPath(); s.forEach(function (p, i) { var px = ox + (p.x - x0) * k, py = oy + (p.y - y0) * k; if (i) g.lineTo(px, py); else g.moveTo(px, py); }); if (s.length === 1) g.lineTo(ox + (s[0].x - x0) * k + 0.5, oy + (s[0].y - y0) * k); g.stroke(); });
+    g.restore();
+  }
+  // Draws one page. mark = keys to highlight (only on screen, never in the PDF).
+  async function renderPage(i, c, mark) {
+    var im = await loadImg(i), cv = document.createElement('canvas'); cv.width = PW * SCALE; cv.height = PH * SCALE;
+    var g = cv.getContext('2d'); g.drawImage(im, 0, 0, cv.width, cv.height); g.scale(SCALE, SCALE);
+    var v = c.fields || {};
+    if (mark && mark.length) { g.fillStyle = 'rgba(250,204,21,.35)'; mark.forEach(function (k) { var f = BY[k]; if (!f || f[3] !== i) return; if (k === 'usage') { var ux = USAGE[v.usage]; if (ux) g.fillRect(ux - 8, 487, 16, 16); return; } g.fillRect(f[4] - 2, f[5] - 9, f[6] + 4, 12); }); }
+    g.fillStyle = '#0B2A73';
+    F.forEach(function (f) { if (f[3] !== i || f[0] === 'usage') return; text(g, v[f[0]], f[4], f[5], f[6], f[0] === 'period_from' || f[0] === 'period_to' || /license|authority/.test(f[0]) ? 7 : 8); });
+    if (i === 0 && USAGE[v.usage]) { g.beginPath(); g.arc(USAGE[v.usage], 495.3, 2.6, 0, Math.PI * 2); g.fill(); }
+    var s = SIG[i], tOk = c.tenant_signed_version === c.version, lOk = c.lessor_signed_version === c.version;
+    if (tOk) { drawSig(g, c.tenant_sig, 44, s.y, 232, 44); text(g, dmy(new Date(c.tenant_signed_at)), 200, s.dy, 70, 7.5); }
+    if (lOk) { drawSig(g, c.lessor_sig, 316, s.y, 232, 44); text(g, dmy(new Date(c.lessor_signed_at)), 472, s.dy, 70, 7.5); }
+    return cv;
+  }
+
+  /* ---------------- a PDF made of the three filled pages ---------------- */
+  function b64bytes(dataUrl) { var b = atob(dataUrl.split(',')[1]), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function buildPdf(jpegs) {
+    var enc = new TextEncoder(), chunks = [], len = 0, offs = [];
+    var put = function (x) { var u = typeof x === 'string' ? enc.encode(x) : x; chunks.push(u); len += u.length; };
+    var obj = function (n, body) { offs[n] = len; put(n + ' 0 obj\n'); body(); put('\nendobj\n'); };
+    var n = jpegs.length, kids = [];
+    for (var i = 0; i < n; i++) kids.push((3 + i * 3) + ' 0 R');
+    put('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+    obj(1, function () { put('<< /Type /Catalog /Pages 2 0 R >>'); });
+    obj(2, function () { put('<< /Type /Pages /Count ' + n + ' /Kids [' + kids.join(' ') + '] >>'); });
+    jpegs.forEach(function (j, i) {
+      var p = 3 + i * 3, content = 'q ' + PW + ' 0 0 ' + PH + ' 0 0 cm /Im0 Do Q';
+      obj(p, function () { put('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + PW + ' ' + PH + '] /Resources << /XObject << /Im0 ' + (p + 2) + ' 0 R >> >> /Contents ' + (p + 1) + ' 0 R >>'); });
+      obj(p + 1, function () { put('<< /Length ' + content.length + ' >>\nstream\n' + content + '\nendstream'); });
+      obj(p + 2, function () { put('<< /Type /XObject /Subtype /Image /Width ' + j.w + ' /Height ' + j.h + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + j.bytes.length + ' >>\nstream\n'); put(j.bytes); put('\nendstream'); });
+    });
+    var total = 3 + n * 3, xref = len;
+    put('xref\n0 ' + total + '\n0000000000 65535 f \n');
+    for (var k = 1; k < total; k++) put(('0000000000' + offs[k]).slice(-10) + ' 00000 n \n');
+    put('trailer\n<< /Size ' + total + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n');
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
+  async function makePdf(c) {
+    var jpegs = [];
+    for (var i = 0; i < 3; i++) { var cv = await renderPage(i, c, null); jpegs.push({ bytes: b64bytes(cv.toDataURL('image/jpeg', 0.88)), w: cv.width, h: cv.height }); }
+    return buildPdf(jpegs);
+  }
+
+  /* ---------------- loading and starting a contract ---------------- */
+  async function load(dealId) {
+    var r = await sb.from('deals').select('*,listings(title,area,price,beds,sqft,property_type)').eq('id', dealId).single();
+    if (r.error) throw new Error(r.error.message);
+    var d = r.data, c = await sb.from('contracts').select('*').eq('deal_id', dealId).maybeSingle();
+    if (c.error) throw new Error(c.error.message);
+    return { d: d, c: c.data };
+  }
+  async function myDetails(d) {
+    var buyer = d.buyer_id === me().id, got = await Promise.all([
+      sb.from('profiles').select('name,phone,company').eq('id', me().id).maybeSingle(),
+      sb.from('identity').select('email,phone,id_type,id_number').eq('user_id', me().id).maybeSingle(),
+      sb.from('listing_owners').select('id,name').eq('id', buyer ? d.owner_id : d.buyer_id).maybeSingle()
+    ]);
+    var p = got[0].data || {}, idn = got[1].data || {}, other = (got[2].data || {}).name || '', o = {}, side = buyer ? 'tenant' : 'lessor';
+    o[side + '_name'] = p.name || ''; o[side + '_email'] = idn.email || me().email || ''; o[side + '_phone'] = idn.phone || p.phone || me().phone || '';
+    if (/emirates/i.test(idn.id_type || '')) o[side + '_eid'] = idn.id_number || '';
+    if (!buyer) o.owner_name = p.name || '';
+    return { mine: o, otherName: other };
+  }
+  function starter(d, mine, otherName) {
+    var l = d.listings || {}, a = d.agreed || {}, start = addDays(new Date(), Number(a.moveInDays) || 30), v = Object.assign({}, mine);
+    var cq = Number(a.cheques) || 1;
+    if (d.buyer_id === me().id && otherName) { v.owner_name = v.owner_name || otherName; v.lessor_name = v.lessor_name || otherName; }
+    if (d.owner_id === me().id) { v.lessor_name = v.lessor_name || mine.lessor_name; if (otherName) v.tenant_name = v.tenant_name || otherName; }
+    return Object.assign(v, {
+      date: dmy(new Date()), usage: 'Residential',
+      building_name: l.title || '', location: l.area || '',
+      property_type: l.property_type || (l.beds != null ? (l.beds ? l.beds + ' bedroom apartment' : 'Studio') : ''),
+      property_area: l.sqft ? String(Math.round(l.sqft * 0.092903)) : '',
+      period_from: dmy(start), period_to: dmy(addDays(addDays(start, 0), 364)),
+      annual_rent: aed(a.amount), contract_value: aed(a.amount),
+      payment_mode: cq + (cq === 1 ? ' cheque' : ' cheques') + (cq > 1 ? ' (equal instalments)' : '')
+    });
+  }
+  // Fills my own blank details (name, email, phone, ID) as long as nobody has signed yet.
+  function missingMine(c, mine) {
+    var v = c.fields || {}, add = {}, any = false;
+    Object.keys(mine).forEach(function (k) { if (mine[k] && !v[k]) { add[k] = mine[k]; any = true; } });
+    return any && !c.tenant_sig && !c.lessor_sig ? add : null;
+  }
+
+  function remember(dealId, c) { try { localStorage.setItem('dh-ct-' + dealId + '-' + me().id, JSON.stringify({ v: c.version, f: c.fields })); } catch (e) {} }
+  /* ---------------- screens ---------------- */
+  var current = null;
+  async function open(dealId) {
+    if (!me()) return window.DH.openAccount('Sign in to see the contract.');
+    panel('<h3>Tenancy contract</h3><p>Loading...</p>');
+    try {
+      var x = await load(dealId), d = x.d, c = x.c;
+      if (d.kind !== 'rent') return panel('<h3>Contract</h3><p>The online contract is for rentals. For a sale, our team prepares the official sale agreement (Form F).</p><button class="sec" id="ct-x">Close</button>'), $('ct-x').onclick = closeSheet;
+      if (!c) {
+        if (!d.agreed || ['agreed', 'drafted', 'signed'].indexOf(d.stage) < 0) return panel('<h3>Tenancy contract</h3><p>The contract opens once you both agree the terms in the chat.</p><button class="sec" id="ct-x">Close</button>'), $('ct-x').onclick = closeSheet;
+        var md = await myDetails(d), ins = await sb.from('contracts').insert({ deal_id: d.id, fields: starter(d, md.mine, md.otherName) }).select().single();
+        if (ins.error) { x = await load(dealId); c = x.c; if (!c) throw new Error(ins.error.message); }
+        else { c = ins.data; await sb.from('messages').insert({ deal_id: d.id, sender_id: me().id, text: 'I started the tenancy contract. Please check your details and the terms, then sign.' }); }
+      } else if (!signedBoth(c)) {
+        var md2 = await myDetails(d), add = missingMine(c, md2.mine);
+        if (add) { var up = await sb.from('contracts').update({ fields: Object.assign({}, c.fields, add) }).eq('deal_id', d.id).eq('version', c.version).select().single(); if (!up.error) c = up.data; }
+      }
+      current = { d: d, c: c }; view();
+    } catch (e) { panel('<h3>Tenancy contract</h3><p>' + esc(e.message) + '</p><button class="sec" id="ct-x">Close</button>'); $('ct-x').onclick = closeSheet; }
+  }
+  async function view() {
+    var d = current.d, c = current.c, buyer = d.buyer_id === me().id, both = signedBoth(c);
+    var mineOk = buyer ? c.tenant_signed_version === c.version : c.lessor_signed_version === c.version, theirsOk = buyer ? c.lessor_signed_version === c.version : c.tenant_signed_version === c.version;
+    var otherWord = buyer ? 'The landlord' : 'The tenant', byOther = c.edited_by && c.edited_by !== me().id && c.version > 1;
+    var key = 'dh-ct-' + d.id + '-' + me().id, seen = null; try { seen = JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) {}
+    var mark = both || !byOther ? [] : seen && seen.v < c.version ? F.map(function (f) { return f[0]; }).filter(function (k) { return ((seen.f || {})[k] || '') !== ((c.fields || {})[k] || ''); }) : seen && seen.v >= c.version ? [] : c.changed;
+    remember(d.id, c);
+    var changedNote = mark.length ? '<div class="dh-box" style="background:#FEF9C3;border-color:#FDE68A"><b>' + otherWord + ' changed:</b> ' + esc(mark.map(function (k) { return BY[k] ? BY[k][1] : k; }).join(', ')) + '. The changes are highlighted in yellow.</div>' : '';
+    var status = both ? '<b style="color:#146c2e">Signed by both of you.</b> This contract is now locked.' : 'You: ' + (mineOk ? 'signed' : 'not signed yet') + ' · ' + otherWord.replace('The ', 'the ') + ': ' + (theirsOk ? 'signed' : 'not signed yet');
+    panel('<h3>Tenancy contract</h3><p class="dh-muted">' + esc((d.listings || {}).title || '') + ' · version ' + c.version + '</p><p>' + status + '</p>' + changedNote +
+      '<div id="ct-pages" style="display:flex;flex-direction:column;gap:8px;margin:8px 0"><p class="dh-muted">Preparing the contract pages...</p></div>' +
+      '<p class="dh-muted" style="font-size:12px">This is the official Ejari unified tenancy contract form, filled in by you both in the app. Tap a page to zoom. After both sign, the landlord must register it on Ejari; our team can book that for you. Direct Homes does not hold any money.</p>' +
+      '<div id="dh-msg"></div>' + (both ? '' : (mineOk ? '' : '<button id="ct-sign">Sign the contract</button>') + '<button class="sec" id="ct-edit">Edit the contract</button>') +
+      '<button class="sec" id="ct-pdf">Download PDF</button>' + (both ? '<button class="sec" id="ct-ejari">Book Ejari appointment</button>' : '') + '<button class="sec" id="ct-chat">Back to chat</button>');
+    if ($('ct-sign')) $('ct-sign').onclick = sign;
+    if ($('ct-edit')) $('ct-edit').onclick = function () { edit(buyer ? 'tenant' : 'lessor'); };
+    if ($('ct-ejari')) $('ct-ejari').onclick = function () { window.DH.bookEjari(d.id); };
+    $('ct-pdf').onclick = pdf;
+    $('ct-chat').onclick = async function () { closeSheet(); await K.loadConvs(); K.openChat(d.id); };
+    try {
+      var box = $('ct-pages'), html = '';
+      for (var i = 0; i < 3; i++) { var cv = await renderPage(i, c, mark); html += '<img data-pg alt="Contract page ' + (i + 1) + '" src="' + cv.toDataURL('image/jpeg', 0.85) + '" style="width:100%;border:1px solid #dfe4ea;border-radius:6px;display:block">'; }
+      if (current.c !== c || !$('ct-pages')) return; box.innerHTML = html;
+      box.style.overflowX = 'auto';
+      box.querySelectorAll('[data-pg]').forEach(function (im) { im.onclick = function () { var z = im.style.width === '220%'; im.style.width = z ? '100%' : '220%'; im.style.maxWidth = 'none'; }; });
+    } catch (e) { if ($('ct-pages')) $('ct-pages').innerHTML = '<p>' + esc(e.message) + '</p>'; }
+  }
+  function edit(sec) {
+    var c = current.c, v = c.fields || {}, tabs = SECTIONS.map(function (s) { return '<button data-sec="' + s[0] + '" style="width:auto;flex:0 0 auto;margin:0;padding:8px 10px;font-size:13px;' + (s[0] === sec ? '' : 'background:#eef1f5;color:#12263f') + '">' + s[1] + '</button>'; }).join('');
+    var inputs = F.filter(function (f) { return f[2] === sec || (sec === 'contract' && f[0] === 'date'); }).filter(function (f, i, a) { return a.indexOf(f) === i; }).map(function (f) {
+      if (f[0] === 'usage') return '<label>' + f[1] + '<select id="ce-usage">' + Object.keys(USAGE).map(function (u) { return '<option' + (v.usage === u ? ' selected' : '') + '>' + u + '</option>'; }).join('') + '</select></label>';
+      var hint = /period|date/.test(f[0]) ? ' placeholder="DD/MM/YYYY"' : /rent|value|deposit/.test(f[0]) ? ' inputmode="numeric" placeholder="e.g. 85,000"' : /eid/.test(f[0]) ? ' placeholder="784-XXXX-XXXXXXX-X"' : '';
+      return '<label>' + f[1] + (REQUIRED.indexOf(f[0]) >= 0 ? '' : ' <span class="dh-muted">(optional)</span>') + '<input id="ce-' + f[0] + '" maxlength="' + f[7] + '" value="' + esc(v[f[0]] || '') + '"' + hint + '></label>';
+    }).join('');
+    panel('<h3>Edit the contract</h3><p class="dh-muted">Both of you can change any field. Saving a change removes both signatures, so you both check and sign the new version.</p><div style="display:flex;gap:6px;overflow-x:auto;margin-bottom:8px">' + tabs + '</div>' + inputs +
+      '<div id="dh-msg"></div><button id="ce-go">Save changes</button><button class="sec" id="ce-x">Back to the contract</button>');
+    document.querySelectorAll('[data-sec]').forEach(function (b) { b.onclick = function () { edit(b.getAttribute('data-sec')); }; });
+    $('ce-x').onclick = view;
+    $('ce-go').onclick = async function () {
+      var nv = Object.assign({}, v), ch = [];
+      F.forEach(function (f) { var el = $('ce-' + f[0]); if (!el) return; var x = String(el.value || '').replace(/\s+/g, ' ').trim().slice(0, f[7] || 120); if ((v[f[0]] || '') !== x) { nv[f[0]] = x; ch.push(f[1]); } });
+      var bad = ['date', 'period_from', 'period_to'].filter(function (k) { return nv[k] && !/^\d{2}\/\d{2}\/\d{4}$/.test(nv[k]); });
+      if (bad.length) return msg('Write ' + BY[bad[0]][1].toLowerCase() + ' as DD/MM/YYYY.');
+      if (!ch.length) return view();
+      $('ce-go').disabled = true; msg('Saving...', true);
+      var r = await sb.from('contracts').update({ fields: nv }).eq('deal_id', current.d.id).eq('version', c.version).select().single();
+      if (r.error || !r.data) { $('ce-go').disabled = false; return msg(r.error ? 'Could not save: ' + r.error.message : 'The other side changed the contract meanwhile. Go back to see their version.'); }
+      current.c = r.data; remember(current.d.id, r.data);
+      await sb.from('messages').insert({ deal_id: current.d.id, sender_id: me().id, text: 'I changed the tenancy contract (' + ch.join(', ') + '). Please check it and sign again.' });
+      toast('Contract saved', 'Version ' + r.data.version, '📝'); view();
+    };
+  }
+  function sign() {
+    var c = current.c, v = c.fields || {}, miss = REQUIRED.filter(function (k) { return !v[k]; });
+    if (miss.length) return msg('Fill in these first (Edit the contract): ' + miss.map(function (k) { return BY[k][1]; }).join(', ') + '.');
+    var buyer = current.d.buyer_id === me().id;
+    panel('<h3>Sign the tenancy contract</h3><p>You are signing version ' + c.version + ' as the ' + (buyer ? 'tenant' : 'landlord (lessor)') + '. Your signature goes on all three pages. If anyone changes the contract later, both signatures are removed.</p><canvas id="dh-pad" style="width:100%;height:170px;border:1px dashed #9aa6b5;border-radius:10px;touch-action:none;background:#fff"></canvas><div id="dh-msg"></div><button id="sg-go">Sign</button><button class="sec" id="sg-clear">Clear</button><button class="sec" id="sg-x">Back</button>');
+    var cv = $('dh-pad'), g = cv.getContext('2d'), strokes = [], cur = null, w = cv.clientWidth || 300, h = cv.clientHeight || 170;
+    cv.width = w; cv.height = h; g.lineWidth = 2.2; g.lineCap = 'round'; g.strokeStyle = '#0B2A73';
+    var at = function (e) { var b = cv.getBoundingClientRect(); return { x: Math.round((e.clientX - b.left) * 10) / 10, y: Math.round((e.clientY - b.top) * 10) / 10 }; };
+    cv.onpointerdown = function (e) { if (cv.setPointerCapture) try { cv.setPointerCapture(e.pointerId); } catch (x) {} cur = [at(e)]; strokes.push(cur); };
+    cv.onpointermove = function (e) { if (!cur) return; var p = at(e), q = cur[cur.length - 1]; cur.push(p); g.beginPath(); g.moveTo(q.x, q.y); g.lineTo(p.x, p.y); g.stroke(); };
+    cv.onpointerup = cv.onpointercancel = function () { cur = null; };
+    $('sg-clear').onclick = function () { strokes = []; g.clearRect(0, 0, w, h); };
+    $('sg-x').onclick = view;
+    $('sg-go').onclick = async function () {
+      if (strokes.reduce(function (n, s) { return n + s.length; }, 0) < 8) return msg('Draw your signature in the box first.');
+      var upd = {}; upd[buyer ? 'tenant_sig' : 'lessor_sig'] = { kind: 'draw', strokes: strokes, w: w, h: h };
+      $('sg-go').disabled = true; msg('Saving...', true);
+      var r = await sb.from('contracts').update(upd).eq('deal_id', current.d.id).eq('version', c.version).select().single();
+      if (r.error || !r.data) { $('sg-go').disabled = false; return msg(r.error ? 'Could not sign: ' + r.error.message : 'The contract changed while you were signing. Go back, check it and sign again.'); }
+      current.c = r.data; var both = signedBoth(r.data);
+      await sb.from('messages').insert({ deal_id: current.d.id, sender_id: me().id, text: both ? 'I signed the tenancy contract. It is now signed by both of us.' : 'I signed the tenancy contract. Please check it and sign too.' });
+      toast(both ? 'Contract signed by both' : 'Signed', both ? 'Next: Ejari registration' : '', '✍️'); view();
+    };
+  }
+  async function pdf() {
+    var c = current.c, d = current.d; msg('Making the PDF...', true); $('ct-pdf').disabled = true;
+    try {
+      var blob = await makePdf(c), name = 'Tenancy-contract-' + (d.ref || d.id.slice(0, 8)) + '-v' + c.version + '.pdf', path = d.id + '/' + name;
+      if (!window.ReactNativeWebView) {
+        var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 60000);
+        sb.storage.from('contracts').upload(path, blob, { upsert: true, contentType: 'application/pdf' }).then(function () {});
+        msg('PDF downloaded.', true);
+      } else {
+        var up = await sb.storage.from('contracts').upload(path, blob, { upsert: true, contentType: 'application/pdf' }); if (up.error) throw new Error(up.error.message);
+        var u = await sb.storage.from('contracts').createSignedUrl(path, 3600); if (u.error) throw new Error(u.error.message);
+        msg('Opening the PDF...', true); window.location.href = u.data.signedUrl;
+      }
+    } catch (e) { msg('Could not make the PDF: ' + e.message); }
+    if ($('ct-pdf')) $('ct-pdf').disabled = false;
+  }
+
+  Object.assign(window.DH, { contract: open, contractPdf: function (c) { return makePdf(c); }, contractForm: { fields: F, render: renderPage } });
 })();
 </script></body>
 </html>
